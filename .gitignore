@@ -74,3 +74,16 @@ config/ogs/bot-base.json5
 config/ogs/bot-v4.json5
 config/ogs/bot-v5c.json5
 src/rank_eval/logs/
+
+# GnuGo binary copied in so the training container can reach it (src/eval/ladder.py)
+tools/
+
+# Game records and data dumps, anywhere in the tree. SGF games, JSONL datasets
+# and the JSON/JSONL evaluation outputs under docs/eval/ are large and are
+# archived to HuggingFace rather than versioned here.
+*.sgf
+*.json
+*.jsonl
+
+# ...but the notebook cache's run index is source, not data.
+!notebooks/data/run_configs.json
