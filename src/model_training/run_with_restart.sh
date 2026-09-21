@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Auto-restarting wrapper for the v5 GRPO training run.
+# Auto-restarting wrapper for a long training run (v5 GRPO, v6 SFT, v6 GRPO).
 #
 # Why this exists: exp05c died at step 1616 with
 #   Fatal Python error: none_dealloc: deallocating None:
@@ -12,24 +12,35 @@
 #
 # Usage — from the repo root inside the training container, under tmux:
 #   bash src/model_training/run_with_restart.sh
+#   TRAIN_SCRIPT=src/model_training/train_sft_v6.py SFT_STAGE=rules \
+#     bash src/model_training/run_with_restart.sh
+#
+# Normally you do not call this directly: `jobctl.sh start <stage>` does, and
+# adds the pause/resume plumbing (ADR 0007).
 #
 # Keep one continuous W&B curve across restarts by exporting the run id:
 #   WANDB_RUN_ID=lc4hyp23 WANDB_RESUME=allow \
 #     bash src/model_training/run_with_restart.sh
 #
+# Pause: `touch <output_dir>/PAUSE` (or `jobctl.sh pause <stage>`). The
+# trainer's PauseCallback checkpoints and exits 0 at the end of the current
+# step; this wrapper sees the flag and exits 0 *without* relaunching.
+#
 # Knobs (environment):
+#   TRAIN_SCRIPT          trainer to run   (default train_grpo_v5.py)
+#   OUTPUT_DIR            override the auto-detected run directory
 #   MAX_RESTARTS          give up after this many restarts       (default 20)
 #   MIN_HEALTHY_SECONDS   a run shorter than this counts as a
 #                         fast failure; 3 consecutive ones abort (default 600)
 #   RESTART_DELAY         seconds to wait before restarting      (default 30)
 #
-# Exit codes: 0 = training completed; otherwise the last trainer exit code, or
-# 2 if the wrapper gave up (restart budget exhausted / crash loop).
+# Exit codes: 0 = training completed or paused on request; otherwise the last
+# trainer exit code, or 2 if the wrapper gave up (restart budget / crash loop).
 
 set -uo pipefail
 
-TRAIN_SCRIPT="src/model_training/train_grpo_v5.py"
-WRAPPER_LOG="src/model_training/logs/run_with_restart.log"
+TRAIN_SCRIPT="${TRAIN_SCRIPT:-src/model_training/train_grpo_v5.py}"
+WRAPPER_LOG="${WRAPPER_LOG:-src/model_training/logs/run_with_restart.log}"
 MAX_RESTARTS="${MAX_RESTARTS:-20}"
 MIN_HEALTHY_SECONDS="${MIN_HEALTHY_SECONDS:-600}"
 RESTART_DELAY="${RESTART_DELAY:-30}"
@@ -39,10 +50,18 @@ if [[ ! -f "$TRAIN_SCRIPT" ]]; then
     exit 2
 fi
 
-# Single source of truth for the output dir: read it back out of the trainer.
-OUTPUT_DIR="$(grep -m1 '^OUTPUT_DIR = ' "$TRAIN_SCRIPT" | cut -d'"' -f2)"
+# Single source of truth for the output dir: ask the trainer if it can answer
+# (the v6 scripts resolve it from env, so grepping a constant would be wrong),
+# otherwise read the constant out of the source.
+if [[ -z "${OUTPUT_DIR:-}" ]]; then
+    if grep -q -- '--print-output-dir' "$TRAIN_SCRIPT"; then
+        OUTPUT_DIR="$(python "$TRAIN_SCRIPT" --print-output-dir 2>/dev/null | tail -1)"
+    else
+        OUTPUT_DIR="$(grep -m1 '^OUTPUT_DIR = ' "$TRAIN_SCRIPT" | cut -d'"' -f2)"
+    fi
+fi
 if [[ -z "$OUTPUT_DIR" ]]; then
-    echo "[wrapper] could not read OUTPUT_DIR from $TRAIN_SCRIPT" >&2
+    echo "[wrapper] could not determine OUTPUT_DIR for $TRAIN_SCRIPT" >&2
     exit 2
 fi
 
@@ -51,6 +70,18 @@ mkdir -p "$(dirname "$WRAPPER_LOG")"
 log() {
     printf '[wrapper %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$WRAPPER_LOG"
 }
+
+paused() {
+    [[ -e "${OUTPUT_DIR}/PAUSE" ]]
+}
+
+# A leftover flag would make the trainer stop again at step 1 and the wrapper
+# exit immediately — refuse instead of silently doing nothing useful.
+if paused; then
+    log "REFUSING TO START: ${OUTPUT_DIR}/PAUSE exists. Use 'jobctl.sh resume', "
+    log "or remove the flag by hand."
+    exit 2
+fi
 
 # Ctrl-C / docker stop must end the whole thing, not trigger a restart.
 stop_requested=0
@@ -66,7 +97,7 @@ resume_flag() {
     fi
 }
 
-log "=== wrapper start === output_dir=${OUTPUT_DIR} max_restarts=${MAX_RESTARTS}"
+log "=== wrapper start === script=${TRAIN_SCRIPT} output_dir=${OUTPUT_DIR} max_restarts=${MAX_RESTARTS}"
 
 restarts=0
 fast_failures=0
@@ -85,6 +116,11 @@ while :; do
     RESUME_FROM="$resume" python "$TRAIN_SCRIPT"
     code=$?
     elapsed=$(( $(date +%s) - started_at ))
+
+    if paused; then
+        log "paused on request after ${elapsed}s (exit ${code}) — not restarting"
+        exit 0
+    fi
 
     if [[ "$stop_requested" -eq 1 ]]; then
         log "interrupted by user after ${elapsed}s (exit ${code}) — not restarting"
@@ -120,6 +156,10 @@ while :; do
 
     log "restarting in ${RESTART_DELAY}s..."
     sleep "$RESTART_DELAY"
+    if paused; then
+        log "paused during restart delay — exiting"
+        exit 0
+    fi
     if [[ "$stop_requested" -eq 1 ]]; then
         log "interrupted during restart delay — exiting"
         exit "$code"
