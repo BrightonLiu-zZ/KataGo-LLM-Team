@@ -114,7 +114,110 @@ from scratch you need the source SGFs (last known location: a Windows machine,
 
 ## Training
 
-**Active — v5c / exp05c (running, W&B `lc4hyp23`):** the first run of this
+**Active — v6 (exp06a → exp06b → exp06c, complete)**
+
+**Why the generation exists:** exp05c raised the held-out core reward 0.485 →
+0.522 while its KataGo top-1 agreement stayed at 4.6 %, it could not count
+liberties (11 % = chance), never named a capturing move (0 %), and called
+occupied points legal. GRPO cannot install rules the base model cannot already
+execute. v6 teaches the rules by SFT first, then lets GRPO train the play.
+Rationale: `docs/adr/0007-sft-first-v6-rules-then-play-then-grpo.md`; every
+number behind it: `docs/EXP06-EVIDENCE.md`; full config snapshot:
+`config/exp06.yaml`.
+
+**How it turned out: the SFT half worked, the GRPO half did not.** exp06b is
+the release model — it plays **1.000 vs the random bot with 0 illegal moves in
+50 games** (v5c: 0.560 with 45 illegal) and is the first model in the project
+to beat GnuGo at all (0.280 vs L1, 0.170 vs L10). exp06c then ran twice for
+~140 GPU-hours and beat it on nothing: top-1 flat, and all three ladder rungs
+within noise at n=50. Both GRPO runs raised *training* reward while
+`frac_reward_zero_std` climbed to 0.33 and 0.49 — sharpening the policy onto
+moves it already preferred, not extending it. The full argument, and the cheap
+pass@k check that would have caught it in two hours instead of six days, are in
+ADR 0007 Amendment 1. **Do not start another GRPO finisher on an SFT policy
+without running that check first.**
+
+### The control plane — use it for anything longer than ten minutes
+
+The GPU is shared and there is no sudo, so every long job is pausable:
+
+```bash
+bash src/model_training/jobctl.sh start  <stage> [args...]
+bash src/model_training/jobctl.sh pause  <stage>     # give the card back
+bash src/model_training/jobctl.sh resume <stage>     # same W&B run, same step
+bash src/model_training/jobctl.sh status [stage]
+bash src/model_training/jobctl.sh logs   <stage> [n]
+```
+
+Stages: `label`, `sft-rules`, `sft-play`, `grpo`, `ladder`. Trainers stop
+within one optimizer step (`PauseCallback` sees `<output_dir>/PAUSE`, saves a
+checkpoint, exits 0; `run_with_restart.sh` does not relaunch); chunked jobs
+(labelling, ladder) lose at most one chunk / one game. `resume` replays the
+environment frozen at `start` and reuses the stage's W&B run id, so a paused
+run is one continuous curve.
+
+### The pipeline, in order
+
+```bash
+# 1. positions (KataGo self-play; ~25 min for 3,500 games)
+bash tmp/run_pipeline_v6.sh positions
+# 2. KataGo labels (100 visits, ~30 positions/s, chunked and resumable)
+bash src/model_training/jobctl.sh start label \
+    --input data/positions_v6.jsonl --out-dir data/labels_v6 \
+    --visits 100 --chunk-size 2000 --limit 180000 \
+    --merge-to data/labels_v6_merged.jsonl
+# 3. datasets (CPU only)
+bash tmp/run_pipeline_v6.sh rules
+bash tmp/run_pipeline_v6.sh play
+# 4. training
+bash src/model_training/jobctl.sh start sft-rules      # exp06a
+bash src/model_training/jobctl.sh start sft-play       # exp06b
+python src/model_training/merge_sft_v6.py              # -> v6b-merged
+PREFLIGHT=1 python src/model_training/train_grpo_v6.py # pre-flight, 10 steps
+bash src/model_training/jobctl.sh start grpo           # exp06c
+```
+
+**GPU footprint, and how it was brought down.** exp06c run 1 sat at **88.7 GB**;
+run 2 does the same work in **47.1 GB** at ~30 s/step instead of 62 s. Three
+changes, in order of how much each was worth:
+
+- **`model_init_kwargs=dict(dtype="bfloat16")` — 16.4 GB.** TRL's
+  `create_model_from_path` documents *"if not explicitly set, `dtype` defaults
+  to `'float32'`"*, and the script hands it a path, so the 8B policy was loaded
+  in fp32 (32.8 GB). `bf16=True` in `TrainingArguments` only drives autocast; it
+  does not change how the weights are stored. The base is frozen under LoRA so
+  it never needed fp32 master weights, and vLLM was always sampling from bf16
+  weights — loading bf16 makes trainer and sampler agree (IS ratio stayed
+  0.9998). **`train_sft_v6.py`'s rules stage takes the same path and was also
+  fp32**; its play stage loads bf16 explicitly and was not affected.
+- **`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` — ~23 GB** of pure
+  fragmentation (torch reserved 85.4 GiB while allocating 62.7 GiB).
+- **`per_device_train_batch_size` 16 → 4** with `gradient_accumulation_steps`
+  raised to match — ~10 GB. This lever bottoms out at 4: going to 2 saved
+  nothing and doubled the step time. `gradient_checkpointing` is already
+  TRL's default.
+
+~47 GB is close to the floor for vLLM colocate: the trainer's 16.4 GB of
+weights and vLLM's own 16.4 GB copy are both unavoidable, leaving KV cache
+(~3 GB), activations (~4 GB) and ~6.6 GB of CUDA context, graphs and kernel
+workspaces outside torch's allocator.
+
+### Evaluation (`src/eval/`)
+
+```bash
+bash src/rank_eval/serve_llm.sh start                  # vLLM, base + adapters
+python src/eval/rule_probe.py --model go-v5c --n 200   # board perception
+python src/eval/topk_eval.py  --model go-v5c           # KataGo top-1/3/10
+python src/eval/ladder.py --model go-v5c --opponent random --games 50
+```
+
+The ladder is the only measurement external to the reward: full games vs the
+uniform-random bot, GnuGo L1 and GnuGo L10, komi 7, colours alternated, scored
+by a GnuGo referee. GnuGo is not in the image — the binary is copied to
+`tools/bin/gnugo` (gitignored) so the container can reach it through the mount.
+Baselines for base / v4 / v5c: `docs/EXP06-EVIDENCE.md` §7.
+
+**Superseded — v5c / exp05c (completed, W&B `lc4hyp23`):** the first run of this
 generation that actually learns — core reward 0.401 → 0.492 over 1,500 steps
 (~1.5× exp04's rate) with entropy held at 0.52 and length at 88 tokens, and
 held-out eval core 0.4853 → 0.5059. Two dead runs preceded it, each
@@ -150,7 +253,7 @@ python src/model_training/train_grpo_v5.py       # RESUME_FROM=auto to continue
 - **Output:** `runs/Qwen3-8B-GRPO-Go-Pro-v5c` (the dead runs left `…-v5/checkpoint-{500,1000}` and `…-v5b/checkpoint-{500,1000,1500}`; kept as evidence)
 - **Reward:** v4 gate + core unchanged, plus a **reasoning layer** (`reward_v5.py`): coordinate mention +0.05, length window down to −0.1, group dedup down to −0.1. CPU tests: `python src/model_training/test_reward_v5.py`
 - **Config vs v4:** lr **2e-6** constant, **warmup_steps=100** (absolute), **max_steps=10000**, **num_generations=16**, grad_accum=8, **temperature=1.15**, **epsilon_high=0.28**, **scale_rewards="group"** (exp05b; exp05's `"batch"` shrank gradients ~3×), **vllm_importance_sampling_mode="token_truncate"** (exp05b; the `sequence_mask` default taxed every gradient ×0.59), adaptive entropy (target 0.5), eval every 500 steps, **`save_steps=200`** (must stay below the crash interval; note exp05c actually saved every 500 because a resumed run keeps the checkpoint's value — see Pitfalls), `save_total_limit=6`, vLLM colocate with **`vllm_enable_sleep_mode=False`** (Amendment 5; `USE_VLLM=False` in the script to fall back entirely)
-- **GPU footprint:** ~**88.7 GB of 97.9 GB (90.6%)**, steady state, since sleep mode was disabled. Shared server — coordinate before launching. If a co-tenant needs more than ~9 GB, try `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` first (torch reserves 85.4 GiB while allocating only 62.7 GiB), then lower `vllm_gpu_memory_utilization` (tight below 0.2: the 8B weights alone need ~16 GB)
+- **GPU footprint:** ~**88.7 GB of 97.9 GB (90.6%)**, steady state, since sleep mode was disabled. Shared server — coordinate before launching. **About 16 GB of that is waste:** `train_grpo_v5.py` passes `model=MODEL_NAME` to `GRPOTrainer` with no `model_init_kwargs`, and TRL's loader defaults to fp32, so exp05/05b/05c all trained a frozen LoRA base in float32. Fix as v6 did — `model_init_kwargs=dict(dtype="bfloat16")` — then `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (torch reserves 85.4 GiB while allocating only 62.7 GiB), then a smaller `per_device_train_batch_size`, and only then lower `vllm_gpu_memory_utilization` (tight below 0.2: the 8B weights alone need ~16 GB). v6 took the same job from 88.7 GB to 47.1 GB this way
 - **Requires:** TRL ≥1.8 — Dockerfile pins `trl==1.9.2` + vLLM `0.25.1+cu129` (GitHub wheel) on a **CUDA 12.9** base. The 12.9/cu129 combination is forced by the host's 12.8 driver (570.x, no sudo): cu130 wheels won't initialize, vLLM's bundled flash-attention is PTX-only for sm_120 (driver can't JIT it) so the script injects `attention_backend=FLASHINFER`, and flashinfer's sm_120 JIT needs nvcc ≥12.9 in the container. The script fails fast if a required knob is missing. Smoke-tested 2026-08-04: ~40s/step, ~68 min per full eval, est. 5.5 days for 10k steps
 - **Stopping rule:** eval reward flat for 4 consecutive evals (2,000 steps) → stop manually. Note this rule assumes "learned then plateaued" — a curve that is flat *from step 0* is a bug, not a plateau; triage it with the recipe under Pitfalls instead of waiting out 2,000 steps
 - **Resume:** `RESUME_FROM=auto` (newest checkpoint in `OUTPUT_DIR`) or a checkpoint path; a crash costs up to `save_steps` = 500 steps ≈ 5 h
@@ -344,6 +447,90 @@ alone. **Before committing to any multi-day run, do the pre-flight below.**
 - **Reward-scale changes make curves incomparable across experiments** (ADR
   0002); compare rank/eval metrics, not raw reward, when the stack changed.
 
+### v6 generation — control plane, data and evaluation (2026-08-23)
+
+- **A run directory created inside the container is root-owned**, so the host
+  user cannot write the `PAUSE` flag into it — `touch` fails and, if the exit
+  code is not checked, the pause silently does nothing. `jobctl.sh` sets and
+  clears the flag through `docker exec` and then verifies it is visible.
+- **`resume` must replay the environment `start` ran with.** jobctl freezes the
+  resolved stage environment in `runs/.jobctl/<stage>/env`; without that, a
+  resume typed without the original `JOBCTL_ENV` launched a *different* stage
+  into a different output directory. (The wrapper's fast-failure guard caught
+  it, which is what that guard is for.)
+- **Never run the vLLM server and KataGo on the card at the same time.**
+  Twice in one afternoon the engine went to `Running: N reqs,
+  0.0 tokens/s` and stayed there until every client request timed out — once
+  with an in-process eval callback also running, once with only KataGo
+  labelling alongside. `EngineCore` sat at 200 % CPU throughout, which points
+  at a FlashInfer JIT/autotune for a batch shape it had not seen, starved of
+  the GPU. The second stall threw away 50 finished games (they run in
+  lockstep, so one dead request kills the whole batch). Serialise the two
+  jobs; `ladder.py` uses a 900 s timeout and `--batch-games` well below
+  `--games` so a stall costs a batch, not a run. Changing `--max-num-seqs`
+  also invalidates the autotune cache and pays the warm-up again at startup.
+- **The same symptom has a second, unrelated cause: CUDA-graph capture. Serve
+  evaluations with `ENFORCE_EAGER=1`.** 2026-09-20, serving exp06c2 for the
+  ladder, the engine wedged the same way (`Running: 8 reqs, 0.0 tokens/s`,
+  `/v1/models` still answering 200 — so a health check must be a real
+  generation, not a liveness ping). Distinguishing it from the entry above:
+  `EngineCore` was at 6.8 % CPU, not 200 %, and the host was idle (load 4.6 on
+  48 cores). **The tell is that it dies at batch turnover:** every attempt
+  completed exactly `--batch-games` games and then hung. A first, "successful"
+  8-game probe had only ever run one batch. Ruled out by direct test: LoRA
+  (8-way bursts against base and adapter both clean), request size (500-token
+  prompts, 512 completions, 8 rounds clean), concurrency, and CPU starvation.
+  vLLM captures graphs at sizes `[1,2,4,8,16]` and specialises them per LoRA
+  (`cudagraph_specialize_lora`), so batch turnover is when a fresh
+  specialisation is needed. `--enforce-eager` fixes it and costs ~3× in
+  throughput (a batch of 8 ladder games: 7 min → 23 min) — a ladder that
+  finishes beats one that does not. Six ladder runs and ~2.5 GPU-hours were
+  lost to this before the pattern was seen.
+- **`VLLM_ATTENTION_BACKEND` no longer exists in vLLM 0.25.1.** It is not in
+  `vllm.envs`, so `-e VLLM_ATTENTION_BACKEND=FLASHINFER` is accepted by Docker,
+  visible in `docker exec ... env`, and **silently ignored** — vLLM then logs
+  `Using FLASH_ATTN attention backend out of potential backends: [...]`. The
+  backend is now an engine argument: `vllm serve --attention-backend
+  FLASHINFER` (`serve_llm.sh` sets it; `train_grpo_v6.py` passes the
+  equivalent `attention_backend=` kwarg into TRL's `LLM` constructor). Confirm
+  from the log line `Using AttentionBackendEnum.FLASHINFER backend.` Every
+  served evaluation before 2026-09-20 — including the base/v4/v5c/v6b ladder
+  baselines — ran on FLASH_ATTN.
+- **An interrupted game is not a played game.** `ladder.py` writes a row with
+  `reason="interrupted"`, `won=False` and no genmoves for every game in flight
+  when the endpoint dies. `--results` is resumable by game index, so those rows
+  made a resume skip those games forever *and* `summarise()` counted them as
+  losses — 48 phantom losses across three v6c2 ladders, with nothing in the
+  output to show for it. Both `done_games()` and `summarise()` now drop them.
+- **A dead endpoint must be fatal in an evaluation.** `ladder.py` used to
+  return `""` after three failed requests, which the engine turns into a pass —
+  a stalled server would quietly produce a game full of forced passes and a win
+  rate that looks like a measurement. It now raises.
+- **Write per-game, not per-batch.** The ladder wrote results only after a
+  whole 16-game chunk; for 20 minutes it looked stuck and the first kill threw
+  away real games.
+- **`PYTHONUNBUFFERED=1` on every `docker exec -d`**, or the log file stays
+  empty for the whole run and there is nothing to watch. `jobctl.sh` sets it.
+- **Position rows carry the rendered board and the ko point**, not just the
+  move list. Rebuilding every prefix of every game by replay is quadratic:
+  3,500 games x 80 moves would be ~11 million `Board.play` calls (two grid
+  deep-copies each) before a single training example exists.
+- **"Should this player pass" is not "no move gains score against the root".**
+  The root value *is* the search's estimate of the best move, so
+  `max(move) - root <= 0` is a coin flip on search noise: measured on 556
+  self-play positions it called 10 of the first 20 moves of games "pass" and
+  none of the positions that actually ended in two passes. Use "PASS is
+  KataGo's top move by policy", which is also how the play data defines a
+  terminal position.
+- **Balance the binary rules tasks.** PASS is right in ~4 % of positions and a
+  true eye exists in a minority of them; sampled naturally, "always answer NO"
+  would score 0.96 and 0.9. The generators enforce a 50/50 split.
+- **The completion mask is worth an explicit guard.** `train_sft_v6.py` runs
+  one batch through the collator before training and refuses to start if
+  nothing is masked — `completion_only_loss` silently degrading to
+  "train on the prompt too" is exactly the kind of failure that looks healthy
+  in the loss curve.
+
 ### Container & CUDA environment
 
 - **Never pipe `docker build` into `tail`/`head`.** The pipe swallows the exit
@@ -422,7 +609,7 @@ alone. **Before committing to any multi-day run, do the pre-flight below.**
 |------|----------|----------|
 | [brightonliuzZ/qwen3-8b-go-v4](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v4) | Full-precision merged model + `qwen3-8b-go-v4-Q4_K_M.gguf` | **Primary deployment model** |
 | [brightonliuzZ/qwen2.5-7b-go](https://huggingface.co/brightonliuzZ/qwen2.5-7b-go) | Legacy 7B full-precision merged model + `qwen-7b-go-Q4_K_M.gguf` | Legacy deployment |
-| [brightonliuzZ/grpo-go-checkpoints](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) | Raw LoRA checkpoints, full and resumable (adapter + optimizer + scheduler + RNG): `v1/checkpoint-800`, `v2/checkpoint-1000`, `v3/checkpoint-500`, `v4/checkpoint-{1500,5000}`, **`v5c/checkpoint-5000`** (exp05c, best held-out eval). Folder names mirror the local `runs/…-<suffix>/` directory, **not** the CONTEXT.md generation numbering | Resuming / research |
+| [brightonliuzZ/grpo-go-checkpoints](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) | Raw LoRA checkpoints, full and resumable (adapter + optimizer + scheduler + RNG): `v1/checkpoint-800`, `v2/checkpoint-1000`, `v3/checkpoint-500`, `v4/checkpoint-{1500,5000}`, **`v5c/checkpoint-5000`** (exp05c, best held-out eval), and the v6 generation's three adapters — `v6a/` (rules SFT), **`v6b/` (the release model: 1.000 vs random, 0 illegal)** and `v6c2/` (GRPO, published for reproducibility, no improvement over v6b). Folder names mirror the local `runs/…-<suffix>/` directory, **not** the CONTEXT.md generation numbering | Resuming / research |
 | [brightonliuzZ/katago-grpo-datasets](https://huggingface.co/datasets/brightonliuzZ/katago-grpo-datasets) | `training_data_augmented_v3.jsonl` | Data / research |
 | [brightonliuzZ/qwen2.5-7b-and-qwen3-8b-go-GGUF-legacy](https://huggingface.co/brightonliuzZ/qwen2.5-7b-and-qwen3-8b-go-GGUF-legacy) | Older GGUF releases | Historical reference |
 
@@ -518,7 +705,7 @@ intermediates were deleted as regenerable.
 
 ---
 
-## Progress snapshot (as of 2026-08-02)
+## Progress snapshot (as of 2026-09-20)
 
 | Item | Status |
 |------|--------|
@@ -537,6 +724,10 @@ intermediates were deleted as regenerable.
 | exp05 run (2026-08-04→05) | **Stopped at ~1490 steps** — flatline; root cause = ~5× effective-step-size deficit (ADR 0006 Amendment 2); weight sync exonerated by `tmp/discriminate_v5.py` |
 | exp05b run (2026-08-05→06) | **Stopped at ~2000 steps** — flat again; trainer learned (`‖lora_B‖`=1.05) but vLLM generated from frozen base: TRL 1.9.2 sleep-mode `reload_weights` bug (trl#5312, ADR 0006 Amendment 3) |
 | **exp05c (v5c, 2026-08-06 →)** | **Running (W&B `lc4hyp23`) — first curve that learns: core 0.401→0.492 @1500 steps, eval core 0.4853→0.5059, entropy 0.52 stable. Crashed once at step 1616 (`none_dealloc`, random C-extension bug); resumed. Now launched via `run_with_restart.sh` (ADR 0006 Amendment 4)** |
+| exp06a (v6 rules SFT, 2026-08-23→24, W&B `ca2953c3`) | Complete — 18,890 steps, 28.4 h. Rule probe on the v6 held-out split; the first v5-file probe result was invalid (leakage: 398 training examples were built from those boards) |
+| exp06b (v6 play SFT, 2026-08-24→25, W&B `dd9e6686`) | Complete — 3,676 steps, 9.6 h. **The generation's release model**: top-1 0.356, top-3 0.611, legal 1.000; ladder 1.000 vs random with **0 illegal moves**, 0.280 vs GnuGo L1, 0.170 vs L10 — the project's first wins against GnuGo |
+| exp06c run 1 (GRPO, 2026-08-29→09-01, W&B `b9993420`) | Stopped at 2,776/4,000 — held-out top-1 flat across 5 evals while train tier rose 0.439→0.490 and `frac_reward_zero_std` climbed to 0.33. Preceded by two aborted launches: `62cc1ec1` (OOM) and `34d4154e` (`entropy_target` 0.5 inherited from ADR 0006 drove entropy 0.10→0.51 and legality 1.000→0.335) |
+| **exp06c2 (GRPO retry, 2026-09-16→19, W&B `e19f3e34`)** | **Complete — 4,000 steps, 72 h, and it changed nothing.** Dense tail reward, temperature 1.15, lr 3e-6, DAPO oversample 2.0; 8 held-out evals flat at top-1 0.36±0.024, all three ladder rungs within noise of exp06b. See ADR 0007 Amendment 1 |
 
 ### Known gaps to close
 
@@ -545,14 +736,18 @@ intermediates were deleted as regenerable.
   now on `brightonliuzZ/grpo-go-checkpoints`. Upload any new best checkpoint
   as soon as it exists; single-copy-on-this-server is exactly what made v4's
   `checkpoint-3000` unrecoverable.
-- **No v5c model has been merged, quantized or played against.** The published
-  GGUF is still v4's, built from the lost `checkpoint-3000`. `v5c/checkpoint-5000`
-  is the best adapter the project has ever produced (held-out eval core 0.5222
-  vs v4's collapsed policy) and is entirely unexercised — the deployment
-  pipeline in "Edge deployment" has never been run on it. v4's own
-  `checkpoint-5000` is likewise unmerged.
-- **exp05c's numbers have never been checked against actual play.** All
-  evidence is reward-model-internal; a GTP match vs the base model (and vs the
-  v4 GGUF) is the only external validation the project has.
+- ~~**exp05c's numbers have never been checked against actual play.**~~ —
+  **closed 2026-08-23:** the local ladder (`src/eval/ladder.py`) plays full
+  refereed games against three opponents; base / v4 / v5c / v6b / v6c2 all have
+  50-game results in `docs/eval/`. v5c wins 0.560 vs the random bot and 0.000
+  against both GnuGo levels.
+- **No v6 model has been merged into a deployable artifact.** The published
+  GGUF is still v4's, built from the lost `checkpoint-3000`. exp06b is the
+  first model in the project that plays legally (0 illegal moves in 50 games)
+  and beats GnuGo, and `runs/Qwen3-8B-SFT-Go-v6b-merged` already exists
+  locally — but it has never been quantized, published as a model repo, or run
+  through the Lizzie path in "Edge deployment". v4's and v5c's adapters are
+  likewise unmerged. **This is now the single-copy risk**: only the LoRA
+  adapters are on HF.
 - v4 training reached epoch 0.35 of a 270,000-step schedule; v5c reached epoch
   0.45 of its own. Resuming either is possible from the checkpoints above.
