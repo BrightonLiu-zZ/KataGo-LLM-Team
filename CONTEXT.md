@@ -112,6 +112,51 @@ generations of the same prompt. Capped well below the KataGo core signal so it
 can shape the prose without outbidding the move quality.
 _Avoid_: CoT reward, style reward, thinking-quality reward (that is the v1 term)
 
+**Perception block**:
+The fixed, engine-checkable part of a v6 completion: `GROUPS`, `THREATS`,
+`CANDIDATES`, `PLAN`, then `MOVE`. Every field is something the rules engine or
+KataGo produced, so the model is asked to *state* what it sees before choosing,
+and the statement can be graded. It replaces v5's free-form `REASONING:` prose,
+which nothing could check.
+_Avoid_: reasoning block, CoT, template, scaffold
+
+**Process term**:
+The v6 reward component that grades the perception block against the board:
+every group the completion names must exist with the liberty count it claims,
+and the groups it calls "in atari" must be exactly the ones that are. Bounded to
+±0.1 so it shapes the statement without outbidding the move signal. A completion
+that omits the block scores 0 for it — only a *claim* can be false.
+_Avoid_: reasoning reward (that is v5's), format reward, consistency reward
+
+**Move tier**:
+The v6 core signal: a step function of the chosen move's rank in KataGo's
+policy — full credit for the top move, 0.8 for the top three, 0.6 for the top
+ten. Past the top ten it ramps down linearly by rank to 0 for the worst legal
+move; exp06c run 1 paid a flat 0.4 there, which left ~3/4 of a median
+position's legal moves with no gradient between them. Replaces v4/v5's
+continuous percentile rank everywhere except that tail, which is v4's rank
+percentile again.
+_Avoid_: rank reward (that is v4's), top-k reward
+
+**Sharpening**:
+What GRPO did to the v6 policy instead of improving it: concentrating sampling
+mass onto the moves the SFT model already preferred, so expected reward under
+sampling rises while the greedy argmax does not move. The signature is training
+reward climbing while `frac_reward_zero_std` climbs with it — by step 4,000
+half the groups had identical rewards across all 16 samples. Distinguish it
+from learning by measuring something outside the reward: held-out top-1 and the
+ladder both stayed flat (ADR 0007 Amendment 1).
+_Avoid_: overfitting (nothing was memorised — the run saw 18 % of one epoch),
+collapse (the policy stayed well-formed and legal), plateau
+
+**Dynamic sampling**:
+Replacing, within a step, every prompt whose generations all earn the same
+reward — such a group has zero advantage and contributes no gradient. exp05c
+spent about a quarter of every batch on them. TRL has no such knob, so
+`src/model_training/dapo_sampling.py` oversamples the generation batch and
+keeps the groups that discriminate.
+_Avoid_: resampling, filtering, DAPO (that is the paper, not the mechanism)
+
 **Held-out split**:
 The evaluation positions excluded from v5 training, chosen by source game so
 that no symmetry variant of an evaluated position leaks into the training set.
@@ -149,6 +194,31 @@ The JSONL written by the non-scoring logging reward
 generated completion. It is the only record of what the model actually said
 during training and is not reconstructable after the fact.
 _Avoid_: trace, sample log, generation log
+
+### Evaluation
+
+**Rule probe**:
+A fixed set of questions about a position that the rules engine can answer
+exactly — how many liberties a group has, which groups are in atari, which move
+captures, whether a point is legal, the full legal-move set, and the board after
+a move. 200 questions per task, one seed, held-out positions. It measures
+whether the model can *read* the board, which no reward curve does: base, v4 and
+v5c are all near chance on it.
+_Avoid_: rules eval, board quiz, sanity check
+
+**Ladder**:
+The local strength yardstick: full games against a fixed set of opponents —
+the uniform-random bot, GNU Go level 1, GNU Go level 10 — komi 7, colours
+alternated, scored by a GnuGo referee under Chinese rules. It replaces OGS rank
+while the bots are parked, and it is the only measurement in the project that
+is external to the reward.
+_Avoid_: benchmark, tournament, gauntlet
+
+**Top-k agreement**:
+The share of held-out positions where the model's move is among KataGo's k best
+by policy. Reported at k = 1, 3, 10. Unlike the reward, it is comparable across
+generations, because it does not depend on the reward scale (ADR 0002).
+_Avoid_: accuracy, hit rate, policy match
 
 ### Deployment
 
