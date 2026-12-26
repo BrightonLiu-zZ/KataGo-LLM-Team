@@ -8,11 +8,11 @@
 # (11 %, = chance), never named a capturing move (0 %), and called occupied
 # points legal (94 % of the time). See docs/EXP06-EVIDENCE.md §1-3 and §7.
 #
-# STATUS  : IN PROGRESS (started 2026-08-23).
+# STATUS  : COMPLETE (2026-08-23 to 2026-09-20).
 #             Stage 0 — control plane, evaluation package, labelling: DONE
-#             exp06a  — rules SFT: pending
-#             exp06b  — play SFT: pending
-#             exp06c  — GRPO: pending
+#             exp06a  — rules SFT: DONE, all exit gates passed
+#             exp06b  — play SFT: DONE, the release model
+#             exp06c  — GRPO: DONE, two runs, no measurable gain
 # AUTHORITY: hand-maintained SNAPSHOT for reproduction. No code reads it. The
 #           executable source of truth is the CONFIG dict in each training
 #           script and the constants in reward_v6.py / play_v6.py. If they
@@ -33,9 +33,9 @@ experiment:
     exp06b: exp06b-sft-play-v6
     exp06c: exp06c-grpo-v6
   wandb_run_ids:
-    exp06a: null
-    exp06b: null
-    exp06c: null
+    exp06a: ca2953c3
+    exp06b: dd9e6686
+    exp06c: e19f3e34      # run 2; run 1 was b9993420
 
 # -----------------------------------------------------------------------------
 # Stage 0 — infrastructure (no training)
