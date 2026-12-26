@@ -1,442 +1,180 @@
-# KataGo-LLM-Team: GRPO-Aligned 9×9 Go AI
+# KataGo × LLM: teaching Qwen3-8B to play 9×9 Go
 
-**Training:** [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) + GRPO (v4 pipeline) · **Edge deployment:** Q4_K_M GGUF on 8GB VRAM via LM Studio + C++ GTP proxy + Lizzie
+[Model](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v6b) ·
+[LoRA adapters](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) ·
+[Play against it](docs/DEPLOYMENT.md) ·
+[All measurements](docs/EXP06-EVIDENCE.md)
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.4-ee4c2c.svg)](https://pytorch.org/)
-[![TRL](https://img.shields.io/badge/TRL-0.29-blueviolet.svg)](https://github.com/huggingface/trl)
-[![llama.cpp](https://img.shields.io/badge/llama.cpp-Edge%20Inference-green.svg)](https://github.com/ggerganov/llama.cpp)
-[![W&B — Qwen2.5-7B (historical)](https://img.shields.io/badge/W%26B-Qwen2.5--7B%20run-orange.svg)](https://wandb.ai/brighton_zz-uc-san-diego/huggingface/runs/eb6zhzfo)
+[KataGo](https://github.com/lightvector/KataGo) plays Go far better than any
+human, but it only tells you where to play, not why. This project fine-tunes a
+language model, Qwen3-8B, to pick a move and say what it sees on the board. The idea
+came from beginners at my university Go club, who wanted the reason and not only the
+move. KataGo is the teacher during training and is not used during play.
 
-> **Repo guide for contributors:** up-to-date paths, commands, and pipeline details live in [`.cursorrules`](.cursorrules).
+**Two rounds of supervised fine-tuning, first the rules and then KataGo's moves,
+gave the project its first wins against a classical Go engine and no illegal moves
+in 150 test games.** In the same tests, reinforcement learning alone never beat that
+engine, and adding it afterwards brought no measurable gain.
 
----
+| 50 games per opponent | Qwen3-8B, untuned | Reinforcement learning only (v5) | Rules, then moves (v6, released) |
+|---|---|---|---|
+| Random legal moves | 6 wins | 28 wins | **50 wins** |
+| GNU Go, level 1 | 0 wins | 0 wins | **12 wins, 4 draws** |
+| GNU Go, level 10 | 0 wins | 0 wins | **8 wins, 1 draw** |
+| Turns with no playable move | 1,063 of 9,213 | 526 of 9,199 | **0 of 6,368** |
 
-## About The Project
+GNU Go is a classical, hand-written Go program. Every model saw the list of legal
+moves in its prompt and gave one answer per turn, with no retries. If the answer was
+illegal, unreadable or would have doomed its own group, the turn became a pass.
 
 https://github.com/user-attachments/assets/441f4623-8106-4288-a5b3-990be05d6aae
 
-This project bridges two challenges: **algorithmic alignment for spatial reasoning** on a 9×9 Go board and **model compression for edge deployment**.
+*What a game against the model looks like, in the Lizzie board program.*
 
-Large language models are not naturally equipped for spatial board games — they lack reliable 2D coordinate reasoning, empty-intersection awareness, and tactical structure. We use [KataGo](https://github.com/lightvector/KataGo) as an **expert teacher for data generation only** (not at inference) and train with **Group Relative Policy Optimization (GRPO)**.
+## What the model writes
 
-**Current pipeline (v4):** [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) is trained on a rebuilt dataset (`prepare_v4_dataset.py` → `data/training_data_v4.jsonl`) with **valid empty coordinates restored** in every prompt, **lopsided positions downsampled** (root winrate above 0.95 or below 0.05 kept at 30%), and a **redesigned reward**: partial-credit format/legality gate + **log-scaled KataGo policy** + **scoreLead percentile rank** among legal moves, with weights **adapted by position closeness** (`root_winrate` near 0.5 vs. decided games). Outputs use `REASONING:` + `MOVE:`; Qwen3 native thinking is **disabled** in chat templates (`enable_thinking=False`) so completions stay within budget. See [`src/model_training/train_grpo_v4.py`](src/model_training/train_grpo_v4.py).
-
-The fine-tuned model is **quantized to 4-bit GGUF** and deployed locally via **LM Studio** and a **C++ GTP proxy** that bridges GTP commands from **Lizzie** (Go GUI) to the LLM's OpenAI-compatible API — real-time inference on consumer GPUs with no cloud dependency.
-
----
-
-## Key Features & Highlights
-
-* **GRPO on Qwen3-8B (v4):** KataGo-grounded rewards combining a **format & empty-intersection gate** (partial credit) with a **composite** of log-scaled move policy and **rank-by-scoreLead** over evaluated legal moves, plus adaptive mixing from root-position winrate. Training: [`train_grpo_v4.py`](src/model_training/train_grpo_v4.py), rollouts: `src/model_training/logs/grpo_training_rollouts_v4.jsonl`, checkpoints: `runs/Qwen3-8B-GRPO-Go-Pro-v4/`.
-
-* **Edge deployment (Qwen3-8B v4 — proven):** Automated pipeline merges LoRA and compresses to 4-bit **`Q4_K_M` GGUF** (~5GB). Runs on **8GB VRAM** consumer GPUs via LM Studio. C++ GTP proxy maintains full board state with **Go capture logic**, renders **ASCII board prompts** matching training format, and outputs **model reasoning to Lizzie's GTP Console** in real time.
-
-* **Base model comparison:** A second proxy (`gtp_proxy_v4_base.exe`) loads the **un-fine-tuned Qwen3-8B** GGUF for side-by-side comparison against the fine-tuned model in Lizzie.
-
-* **C++ GTP proxy:** Standalone executables (`cpp-httplib`) forward GTP from Lizzie to LM Studio's OpenAI-compatible API — no Python on the inference hot path. `<think>` tags stripped automatically; reasoning text shown via stderr.
-
-* **Legacy scripts:** [`train_grpo_v3.py`](src/model_training/train_grpo_v3.py) (v3 composite reward, `max_completion_length` 1024); [`train_grpo.py`](src/model_training/train_grpo.py) (v1 four-layer outcome-regret stack, ~5k augmented examples from a small curated set).
-
----
-
-## HuggingFace Artifacts
-
-### Repos at a glance
-
-| Repo | What's in it | Who needs it |
-|------|-------------|--------------|
-| [brightonliuzZ/qwen3-8b-go-v4](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v4) | Full-precision merged model + **Q4_K_M GGUF** | Everyone (see below) |
-| [brightonliuzZ/qwen2.5-7b-go](https://huggingface.co/brightonliuzZ/qwen2.5-7b-go) | Legacy 7B full-precision merged model + **Q4_K_M GGUF** | Legacy users |
-| [brightonliuzZ/grpo-go-checkpoints](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) | Raw LoRA checkpoints (v1/v2/v3) | Researchers resuming training |
-| [brightonliuzZ/katago-grpo-datasets](https://huggingface.co/datasets/brightonliuzZ/katago-grpo-datasets) | v3 augmented training data | Data / research use |
-| [brightonliuzZ/qwen2.5-7b-and-qwen3-8b-go-GGUF-legacy](https://huggingface.co/brightonliuzZ/qwen2.5-7b-and-qwen3-8b-go-GGUF-legacy) | Older GGUF releases | Historical reference |
-
-### What are all these files?
-
-Each model repo (`qwen3-8b-go-v4`, `qwen2.5-7b-go`) contains two categories of files:
-
-**Category 1 — GGUF file (what most users want)**
-
-| File | Size | Purpose |
-|------|------|---------|
-| `qwen3-8b-go-v4-Q4_K_M.gguf` | ~5 GB | 4-bit quantized model. **Load directly in LM Studio** to play Go via Lizzie. Runs on 8GB VRAM. |
-| `qwen-7b-go-Q4_K_M.gguf` | ~4.5 GB | Same idea, legacy 7B model. |
-
-**→ If you just want to play Go with the AI, download only the `.gguf` file.**
-
-**Category 2 — Full-precision model files (advanced use)**
-
-These files together form the complete model in HuggingFace/PyTorch format:
-
-| File(s) | Purpose |
-|---------|---------|
-| `model-000XX-of-000XX.safetensors` | The actual model weights, split into shards (~5 GB each). Needed for fine-tuning or re-quantizing. |
-| `config.json` | Model architecture config (num layers, hidden size, etc.). Required to load the model in Python. |
-| `tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt` | Tokenizer files — converts text ↔ token IDs. Required for training and inference in Python. |
-| `generation_config.json` | Default generation parameters (temperature, max tokens, etc.). |
-| `chat_template.jinja` | Defines how conversations are formatted before being passed to the model. |
-| `added_tokens.json`, `special_tokens_map.json` | Special tokens added during fine-tuning (e.g. pad token). |
-| `.gitattributes` | Tells git-lfs which files are stored as large binary blobs (the safetensors shards). Not a model file. |
-
-**→ You only need these if you want to:** run the model in Python (`transformers`), continue fine-tuning, or produce a new GGUF with different quantization.
-
----
-
-## Table of Contents
-
-1. [Key Features & Highlights](#key-features--highlights)
-2. [Architecture Overview](#architecture-overview)
-3. [Training & data pipeline](#training--data-pipeline)
-4. [Training & algorithm background](#training--algorithm-background)
-5. [Results](#results)
-6. [Edge deployment (Qwen3-8B v4) — proven](#edge-deployment-qwen3-8b-v4--proven)
-7. [Edge deployment (Qwen2.5-7B v1) — legacy](#edge-deployment-qwen25-7b-v1--legacy)
-8. [Automated GGUF pipeline](#automated-gguf-pipeline)
-9. [Citations](#citations)
-
----
-
-## Architecture Overview
-
-Two tracks: **research training (Qwen3-8B v4)** and **edge deployment (v4 GGUF + Lizzie)**, plus a legacy 7B path.
-
-```mermaid
-flowchart TB
-  subgraph trainTrack [Track A: Training Qwen3-8B v4]
-    SGF[Raw 9x9 SGFs]
-    KA[KataGo analysis]
-    V3Ready[v3 JSONL pipeline quality filter augment]
-    AugShuf["training_data_augmented_shuffled_v3.jsonl ~270k"]
-    PrepV4[prepare_v4_dataset.py]
-    V4DS["training_data_v4.jsonl ~113k"]
-    GRPOv4[train_grpo_v4.py LoRA]
-    SGF --> KA --> V3Ready --> AugShuf --> PrepV4 --> V4DS --> GRPOv4
-  end
-
-  subgraph edgeTrack [Track B: Edge Qwen3-8B v4]
-    LoRA8[GRPO LoRA checkpoint-3000]
-    Merge8[Merge LoRA CPU]
-    GGUF8[qwen3-8b-go-v4-Q4_K_M.gguf]
-    LM8[LM Studio localhost:1234]
-    Liz8[Lizzie GTP]
-    Proxy8["gtp_proxy_v4.exe (board + captures + reasoning)"]
-    LoRA8 --> Merge8 --> GGUF8 --> LM8
-    Liz8 --> Proxy8 --> LM8
-  end
-
-  subgraph baseTrack [Track C: Base Model Comparison]
-    BaseGGUF[Qwen3-8B-Q4_K_M.gguf from HuggingFace]
-    LMBase[LM Studio localhost:1234]
-    LizBase[Lizzie GTP]
-    ProxyBase[gtp_proxy_v4_base.exe]
-    BaseGGUF --> LMBase
-    LizBase --> ProxyBase --> LMBase
-  end
-```
-
-ASCII summary:
+This is a real answer from the released model on a test position. The model plays White,
+drawn as `O`.
 
 ```text
-Track A (v4):   SGF → KataGo → v3-ready → augment+shuffle → prepare_v4_dataset → GRPO v4 (Qwen3-8B)
-Track B (v4):   LoRA merge → GGUF → LM Studio ← REST ← gtp_proxy_v4 ← Lizzie (with reasoning in GTP Console)
-Track C (base): Qwen3-8B GGUF (HuggingFace) → LM Studio ← REST ← gtp_proxy_v4_base ← Lizzie
-Legacy  (7B):   LoRA merge → GGUF → LM Studio ← REST ← gtp_proxy ← Lizzie
+   A B C D E F G H J
+ 6 . . . . . X . . .
+ 5 . . . . . . . . .
+ 4 . . . O O X . . .        (rows 7 to 9 and 1 to 2 are empty)
+ 3 . . . . X O X . .
+
+GROUPS: B{E3}=2 W{F3}=1 B{G3}=3 W{D4,E4}=4 B{F4}=2 B{F6}=4
+THREATS: W{F3} in atari -> escape at F2
+CANDIDATES: F2 saves W{F3} (+0.0); D3 ataris B{E3} (-0.1); F5 ataris B{F4} (-0.2)
+PLAN: play F2 to save W{F3}.
+MOVE: F2
 ```
 
----
+- **GROUPS** lists connected stones and how many empty points each group touches. A
+  group with none left is captured. White's F3 has one left, so it is about to be taken.
+- **THREATS** names every group in that danger, called *atari*, and the way out.
+- **CANDIDATES** gives up to three moves with the model's estimate of the points each gains.
+- **PLAN** and **MOVE** give the choice. F2 is also KataGo's first choice here.
 
-## Training & data pipeline
+The format is fixed so that code can check it. On 2,397 test positions, 99.5% of the
+groups the model named were real and had the stated count, and 98.9% of its THREATS
+lines named exactly the right groups.
 
-Run from repository root unless a script says otherwise.
+## How it was trained
 
-### v4 dataset (no re-augmentation)
+Earlier versions used reinforcement learning alone. Their training scores rose and
+their explanations read well, but a quiz showed they could not read the board. They
+counted a group's empty neighbours correctly about 11% of the time and almost never found a
+capturing move. So v6 teaches the rules first. ([Earlier versions](docs/HISTORY.md) also
+covers two silent training bugs that had to be found along the way.)
 
-1. Build the v3 augmented shuffled file via your existing v3 data scripts (quality filter → `data_augmentation.py` → shuffle), producing e.g. **`data/training_data_augmented_shuffled_v3.jsonl`** (~270k rows).
-2. Run:
+```mermaid
+flowchart LR
+  A[Qwen3-8B] --> B["1. Rules<br/>302,210 board questions<br/>answered by a rules engine"]
+  B --> C["2. Moves<br/>117,603 positions<br/>labelled by KataGo"]
+  C --> D[Released model v6b]
+  C -.-> E["3. GRPO<br/>no measurable gain"]
+```
+
+1. **Rules.** A Go rules engine written in Python generates questions such as "which
+   groups are in atari?" and "what does the board look like after this move?". It also
+   computes every answer. Quiz accuracy went from 20% to 98%.
+2. **Moves.** The model learns to fill in the format above and finish with KataGo's
+   preferred move. It now picks KataGo's first choice 35.6% of the time and one of
+   its top three 61.1% of the time.
+
+Both stages train one LoRA adapter (rank 128) with Hugging Face TRL on a single GPU,
+38 GPU hours in total. Reasons and rejected options are in
+[ADR 0007](docs/adr/0007-sft-first-v6-rules-then-play-then-grpo.md).
+
+## What reinforcement learning added
+
+After stage 2, I ran GRPO twice with different settings, about 140 GPU hours. GRPO
+samples several answers per position and rewards the better ones. The training reward
+rose, but nothing outside it moved.
+
+| | Before GRPO (v6b) | After GRPO (v6c2) |
+|---|---|---|
+| Training reward for move quality | 0.413 at the start | 0.482 at the end |
+| Picks KataGo's first choice, 2,397 positions | 35.6% | 35.2% |
+| Score vs GNU Go level 1, 50 games | 0.28 | 0.22 |
+| Score vs GNU Go level 10, 50 games | 0.17 | 0.28 |
+
+A draw counts as half a win. With 50 games, both GNU Go differences are within chance.
+
+By the end, in about half of the positions all 16 sampled answers earned the same
+reward, which leaves GRPO nothing to learn from. The model had become more certain of
+moves it already preferred. The lesson is to sample several answers per position
+before a long run and check whether the best move ever appears. That takes about two
+hours. Details are in
+[ADR 0007, Amendment 1](docs/adr/0007-sft-first-v6-rules-then-play-then-grpo.md#amendment-1--stage-3-grpo-produced-no-measurable-gain-2026-09-20).
+
+## How it was evaluated
+
+None of these checks can see the training reward.
+
+- **Board quiz** ([`rule_probe.py`](src/eval/rule_probe.py)): six kinds of rules
+  question, 200 each, graded by the rules engine.
+- **Agreement with KataGo** ([`topk_eval.py`](src/eval/topk_eval.py)): how often the
+  model's move is KataGo's first choice, or in its top 3 or top 10.
+- **Full games** ([`ladder.py`](src/eval/ladder.py)): 50 games against each of three
+  opponents, colours alternated, 7 points of compensation for White, scored by GNU Go.
+
+The test positions for v6 come from games kept out of all v6 training data. An
+earlier test set turned out to overlap with it, so I rebuilt the set and measured again.
+
+## Limits
+
+- **It is not a strong player.** It loses most games to GNU Go, and the goal of
+  scoring 50% against level 1 was not met.
+- **Nobody has tested whether the explanations help a learner.** Only their facts
+  about groups and threats have been checked.
+- **Stage 2 cost some quiz ability.** The released model scores 63% on the board quiz,
+  down from 98% after stage 1. Many of its answers no longer follow the quiz format and
+  run out of space. Inside its own format it still reads the board correctly, as shown above.
+- **It often misses the end of the game.** Where KataGo would pass, it passes about half the time.
+- **Baselines are not perfectly matched.** The quiz scores for the untuned model come from
+  an older test set, so the 20% to 98% gain is approximate.
+
+## Use it
+
+**Play.** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explains how to run the 4-bit model on a
+Windows PC with an 8 GB GPU. A small C++ program connects the Lizzie board to the
+local model server. The results above come from the full-precision weights. The 4-bit
+file has only had a short check, described on that page.
+
+**Reproduce.** The v6 training data is not published. The scripts that generate it are in
+[`src/data_acquiring/`](src/data_acquiring/), and every setting is in
+[config/exp06.yaml](config/exp06.yaml). Inside the [`Dockerfile`](Dockerfile) environment:
 
 ```bash
-python prepare_v4_dataset.py
+# 1. generate positions, label them with KataGo, build the two datasets
+#    gen_positions_v6.py -> katago_label.py -> gen_rules_tasks_v6.py, gen_play_sft_v6.py
+# 2. train
+bash src/model_training/jobctl.sh start sft-rules    # stage 1
+bash src/model_training/jobctl.sh start sft-play     # stage 2
+python src/model_training/merge_sft_v6.py            # fold the adapter into the weights
 ```
 
-This writes **`data/training_data_v4.jsonl`** (~113k rows): **re-adds valid empty coordinates** to each user prompt (they were dropped by augmentation), keeps **30%** of **lopsided** rows (root winrate above 0.95 or below 0.05), keeps all **balanced** rows, then shuffles.
-
-### v4 training
-
-```bash
-python src/model_training/train_grpo_v4.py
-```
-
-Requires `data/training_data_v4.jsonl`. Checkpoints: **`runs/Qwen3-8B-GRPO-Go-Pro-v4/`**.
-
-### v3 / v1 (legacy)
-
-```bash
-python src/model_training/train_grpo_v3.py   # v3: augmented shuffled v3 dataset
-python src/model_training/train_grpo.py      # v1: outcome-regret, smaller ~5k set
-python src/model_training/train_grpo_laptop.py
-python src/model_training/train_grpo_local.py
-```
-
-**v1 data story (historical):** ~312 curated positions → **~5,000** examples via D4 × colour flip (16×). KataGo supplies candidate evaluations for the regret-style reward.
-
----
-
-## Training & algorithm background
-
-### Problem
-
-Text-based LLMs struggle on ASCII boards: legal empty points, occupied intersections, and move quality vs. a strong oracle are all hard without targeted rewards and prompts.
-
-### Primary approach: GRPO v4 (Qwen3-8B)
-
-KataGo is used only when building **training JSONL** (per-move policy / scoreLead / winrate fields in `katago_evals`). At inference, the LLM does not call KataGo.
-
-**v4 reward stack** ([`train_grpo_v4.py`](src/model_training/train_grpo_v4.py)):
-
-| Layer | Role |
-|-------|------|
-| **Gate — format & spatial legality** | `MOVE:` missing → −1.0; valid coord but occupied / illegal → −0.5; legal on `.` → 0.0 |
-| **Core — KataGo composite** | For legal moves: **w_policy × R_policy_log + w_rank × R_rank**. `R_policy_log` is log-scaled KataGo prior; `R_rank` is percentile rank by **scoreLead** over legal evaluated moves. **w_policy / w_rank** depend on **closeness** of `root_winrate` to 0.5 (stronger rank weight in close games). |
-| **Logging** | Non-scoring; `src/model_training/logs/grpo_training_rollouts_v4.jsonl` |
-
-**Output format:** `REASONING:` then `MOVE:` (no `</think>` scaffold). **`enable_thinking=False`** in `apply_chat_template()` for training and interactive tests.
-
-### Legacy approaches (short)
-
-| Version | Script | Core idea |
-|---------|--------|-----------|
-| **v3** | `train_grpo_v3.py` | Gate + **0.5×policy + 0.3×score + 0.2×winrate**; `max_completion_length` 1024 |
-| **v1** | `train_grpo.py` | Four layers: format/tags, thinking coherence, **outcome regret** \(\text{wr}_{\text{chosen}} - 1.5(\text{wr}_{\text{best}} - \text{wr}_{\text{chosen}})\), logging |
-
-The **1.5× regret** term in v1 discourages "any legal move in a won game"; v4 instead emphasizes **rank-by-scoreLead** and **log policy** plus dataset balancing for lopsided roots.
-
-### Key hyperparameters
-
-**Qwen3-8B GRPO v4** ([`train_grpo_v4.py`](src/model_training/train_grpo_v4.py)):
-
-| Parameter | Value |
-|-----------|-------|
-| Base model | `Qwen/Qwen3-8B` |
-| Training | GRPO + LoRA (`r=16`, `lora_alpha=32`, dropout `0.05`) |
-| Learning rate | `5e-6` |
-| LR schedule | `constant_with_warmup`, warmup ratio `0.02` |
-| Optimizer | Adam `β1=0.9`, `β2=0.99`, weight decay `0.1` |
-| Batch | `16` / device, grad accum `4`, `num_generations` `8` |
-| Max completion length | `512` |
-| Max steps | `270000` (ceiling; stop manually if desired) |
-| Save steps | `500` |
-| Precision | `bf16` |
-| Logging | W&B (`report_to="wandb"`) |
-
-**Qwen2.5-7B GRPO v1 (historical reference):**
-
-| Parameter | Value |
-|-----------|-------|
-| Base model | `Qwen/Qwen2.5-7B-Instruct` |
-| Training | GRPO + LoRA (`r=16`, `lora_alpha=32`) |
-| Learning rate | `5e-6` (cosine + ~10% warmup in original run) |
-| Batch | `8` / device, grad accum `2` |
-| Generations | `8` |
-| Max completion length | `1024` |
-| Steps (reported run) | `1000` |
-| Script | `src/model_training/train_grpo.py` |
-
----
-
-## Results
-
-### Qwen3-8B v4
-
-Training metrics are logged to **Weights & Biases** when `report_to="wandb"` is enabled; link your project/run URL in your own docs or W&B project page. **No single public run ID is fixed in this README.**
-
-### Qwen2.5-7B v1 (historical)
-
-**[View v1 training run on W&B →](https://wandb.ai/brighton_zz-uc-san-diego/huggingface/runs/eb6zhzfo)**
-
-The v1 checkpoint path described in the original blog-style notes was e.g. `MyModel/Qwen2.5-7B-GRPO-Go-Pro-v1/` (LoRA + artefacts; versions of TRL / Transformers / PyTorch as in that run).
-
----
-
-## Edge deployment (Qwen3-8B v4) — proven
-
-### Overview
-
-The fine-tuned Qwen3-8B v4 model is quantized to 4-bit GGUF and runs locally on consumer GPUs. The C++ GTP proxy maintains full Go board state (including captures), renders ASCII prompts matching the training format, and forwards GTP between Lizzie and LM Studio.
-
-```
-┌──────────┐   GTP stdin/stdout   ┌──────────────────────────┐   POST /v1/chat/completions   ┌──────────────────────┐
-│  Lizzie  │ ──────────────────►  │  gtp_proxy_v4.exe        │ ─────────────────────────►   │  LM Studio           │
-│  (Go GUI)│ ◄──────────────────  │  (board + captures +     │ ◄─────────────────────────   │  localhost:1234       │
-│          │   move on stdout     │   reasoning on stderr)   │     JSON response             │  qwen3-8b-go-v4-     │
-│          │   reasoning on GTP   │                          │                               │  Q4_K_M.gguf         │
-└──────────┘   Console (stderr)   └──────────────────────────┘                               └──────────────────────┘
-```
-
-### Prerequisites
-
-| Requirement | Details |
-|-------------|---------|
-| **OS** | Windows 11 |
-| **GPU** | NVIDIA 8GB+ VRAM (e.g. RTX 4060 Laptop) |
-| **Software** | [LM Studio](https://lmstudio.ai/), [Lizzie](https://github.com/featurecat/lizzie/releases) |
-| **GGUF model** | `qwen3-8b-go-v4-Q4_K_M.gguf` — download from [brightonliuzZ/qwen3-8b-go-v4](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v4) or produce with `export_gguf_model_v4.sh` |
-| **GTP proxy** | `gtp_proxy_v4.exe` — built from `gtp_proxy_v4.cpp` |
-
-### Quick start
-
-1. **Quantize** (on Linux/Docker):
-   ```bash
-   bash src/deployment/export_gguf_model_v4.sh
-   ```
-2. **Transfer** `qwen3-8b-go-v4-Q4_K_M.gguf` to your Windows machine and place in LM Studio's model directory.
-3. **Load model** in LM Studio → Start Server on `localhost:1234`.
-4. **Build proxy** (Windows Developer Command Prompt):
-   ```bat
-   cd src\interception
-   cl.exe /std:c++17 /EHsc /utf-8 /W4 /O2 gtp_proxy_v4.cpp /Fe:gtp_proxy_v4.exe /link ws2_32.lib
-   ```
-5. **Configure Lizzie**: point engine to absolute path of `gtp_proxy_v4.exe`. No extra args.
-6. Play! Model reasoning appears in Lizzie's GTP Console.
-
-### Base model comparison
-
-To compare the fine-tuned model against the **un-fine-tuned Qwen3-8B**:
-
-1. Download `Qwen3-8B-Q4_K_M.gguf` from [Qwen/Qwen3-8B-GGUF](https://huggingface.co/Qwen/Qwen3-8B-GGUF) on HuggingFace (~5GB).
-2. Build the base proxy:
-   ```bat
-   cl.exe /std:c++17 /EHsc /utf-8 /W4 /O2 gtp_proxy_v4_base.cpp /Fe:gtp_proxy_v4_base.exe /link ws2_32.lib
-   ```
-3. In LM Studio, swap to the base model. In Lizzie, switch engine to `gtp_proxy_v4_base.exe`.
-
----
-
-## Edge deployment (Qwen2.5-7B v1) — legacy
-
-This path uses the **published** **`qwen-7b-go-Q4_K_M.gguf`** (Qwen2.5-7B-based).
-
-### Prerequisites
-
-* **OS:** Windows 11
-* **GPU:** NVIDIA **8GB+** VRAM (e.g. RTX 4060 Laptop)
-* **Software:** [LM Studio](https://lmstudio.ai/)
-
-### Step 1 — Get Lizzie
-
-> **[https://github.com/featurecat/lizzie/releases](https://github.com/featurecat/lizzie/releases)**
-
-### Step 2 — Download the GGUF
-
-> **[https://huggingface.co/brightonliuzZ/qwen2.5-7b-go](https://huggingface.co/brightonliuzZ/qwen2.5-7b-go)**
-
-File: **`qwen-7b-go-Q4_K_M.gguf`**
-
-### Step 3 — LM Studio
-
-1. Load `qwen-7b-go-Q4_K_M.gguf`.
-2. **Local Server** → Start; default **`localhost:1234`**.
-
-### Step 4 — Lizzie + proxy
-
-1. Download **`gtp_proxy_windows.zip`** from [Releases](https://github.com/BrightonLiu-zZ/KataGo-LLM-Team/releases).
-2. Point Lizzie's engine to **`gtp_proxy.exe`** (absolute path). **No extra CLI args.**
-
-**Measured edge inference (RTX 4060 Laptop, 8GB VRAM, full GPU offload):**
-
-| Metric | Value |
-|--------|-------|
-| Throughput | ~42.5 tokens/sec |
-| TTFT | ~0.52s |
-| On-disk model | ~4.5GB (Q4_K_M) |
-| Network | 0 (local) |
-
----
-
-## Automated GGUF pipeline
-
-### Qwen3-8B v4
-
-[`src/deployment/export_gguf_model_v4.sh`](src/deployment/export_gguf_model_v4.sh):
-
-| Phase | What happens |
-|-------|----------------|
-| **1** | CPU merge of GRPO LoRA into **`Qwen3-8B`** → `./merged-qwen3-8b-go-v4` |
-| **2** | Build `llama.cpp` / `llama-quantize` (fresh clone for Qwen3 support) |
-| **3** | FP16 GGUF → `qwen3-8b-go-v4-f16.gguf` |
-| **4** | `Q4_K_M` → `qwen3-8b-go-v4-Q4_K_M.gguf` |
-
-```bash
-bash src/deployment/export_gguf_model_v4.sh
-```
-
-Edit **`LORA_CKPT_PATH`** inside the script for your checkpoint.
-
-### Qwen2.5-7B v1 (legacy)
-
-[`src/deployment/legacy_7b/export_gguf_model.sh`](src/deployment/legacy_7b/export_gguf_model.sh):
-
-| Phase | What happens |
-|-------|----------------|
-| **1** | CPU merge of GRPO LoRA into **`Qwen2.5-7B-Instruct`** → `./merged-qwen-7b-go` |
-| **2** | Build `llama.cpp` / `llama-quantize` |
-| **3** | FP16 GGUF → `qwen-7b-go-f16.gguf` |
-| **4** | `Q4_K_M` → `qwen-7b-go-Q4_K_M.gguf` |
-
----
-
-## Citations
-
-**GRPO / DeepSeekMath**
-```bibtex
-@article{shao2024deepseekmath,
-  title   = {DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models},
-  author  = {Zhihong Shao and Peiyi Wang and Qihao Zhu and Runxin Xu and Junxiao Song and
-             Mingchuan Zhang and Y. K. Li and Y. Wu and Daya Guo},
-  year    = {2024},
-  eprint  = {arXiv:2402.03300}
-}
-```
-
-**TRL**
-```bibtex
-@software{vonwerra2020trl,
-  title   = {TRL: Transformers Reinforcement Learning},
-  author  = {von Werra, Leandro and Belkada, Younes and Tunstall, Lewis and Beeching, Edward and
-             Thrush, Tristan and Lambert, Nathan and Huang, Shengyi and Rasul, Kashif and
-             Gallouédec, Quentin},
-  license = {Apache-2.0},
-  url     = {https://github.com/huggingface/trl},
-  year    = {2020}
-}
-```
-
-**KataGo**
-```bibtex
-@article{wu2019accelerating,
-  title   = {Accelerating Self-Play Learning in Go},
-  author  = {David J Wu},
-  year    = {2019},
-  eprint  = {arXiv:1902.10565}
-}
-```
-
-**Qwen2.5**
-```bibtex
-@article{qwen2025qwen25,
-  title   = {Qwen2.5 Technical Report},
-  author  = {Qwen Team},
-  year    = {2025},
-  url     = {https://arxiv.org/abs/2412.15115}
-}
-```
-
-**Qwen3** (model card / report)
-```bibtex
-@misc{qwen3_2025,
-  title        = {Qwen3},
-  author       = {{Qwen Team}},
-  year         = {2025},
-  howpublished = {\url{https://huggingface.co/Qwen/Qwen3-8B}}
-}
-```
+[CLAUDE.md](CLAUDE.md#training) has the full command lines and the problems met on the way.
+
+**Download.**
+
+| Hugging Face repo | Contents |
+|---|---|
+| [qwen3-8b-go-v6b](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v6b) | Released model, 4-bit GGUF |
+| [grpo-go-checkpoints](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) | LoRA adapters: `v6a` (after stage 1), `v6b` (released), `v6c2` (after GRPO), and v1 to v5 |
+| [katago-grpo-datasets](https://huggingface.co/datasets/brightonliuzZ/katago-grpo-datasets) | Training data from v3 |
+
+**Read more.** [Earlier versions](docs/HISTORY.md) ·
+[Design decisions](docs/adr/) · [Glossary](CONTEXT.md)
+
+## License and credits
+
+Code is released under [Apache 2.0](LICENSE). The project builds on
+[KataGo](https://github.com/lightvector/KataGo) ([paper](https://arxiv.org/abs/1902.10565)),
+[Qwen3](https://huggingface.co/Qwen/Qwen3-8B),
+[TRL](https://github.com/huggingface/trl),
+GRPO from [DeepSeekMath](https://arxiv.org/abs/2402.03300),
+[GNU Go](https://www.gnu.org/software/gnugo/) and
+[Lizzie](https://github.com/featurecat/lizzie).
