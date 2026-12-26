@@ -1,8 +1,9 @@
 # KataGo-LLM Team
 
-Teaching a large language model to play 9×9 Go by reinforcement learning against
-a KataGo teacher, then shipping the result to a consumer GPU so it can be played
-against in a normal Go GUI.
+Teaching a large language model to play 9×9 Go with KataGo as the teacher, then
+shipping the result to a consumer GPU so it can be played against in a normal Go
+GUI. Generations up to v5 trained by reinforcement learning alone; v6 teaches the
+rules and KataGo's moves by supervised fine-tuning first.
 
 This file is a glossary and nothing else. Operational instructions live in
 [CLAUDE.md](./CLAUDE.md); the record of past decisions lives in
