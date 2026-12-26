@@ -15,10 +15,10 @@ Single source of truth for this repo. Prefer this over stale comments in random 
 
 ## What this repo is
 
-- **Goal:** Train LLMs to play **9×9 Go** with **GRPO** (Group Relative Policy Optimization), using **KataGo** as the teacher.
-- **Current training stack:** **Qwen/Qwen3-8B** — active experiment is **exp05c** (**`train_grpo_v5.py`** launched via `run_with_restart.sh`, datasets from `prepare_v5_split.py`, rationale in ADR 0006 + Amendments 2–4; exp05 and exp05b were both stopped after diagnosed bugs, see Pitfalls). Last completed run: exp04 (`train_grpo_v4.py`, `data/training_data_v4.jsonl`).
+- **Goal:** Train LLMs to play **9×9 Go** and state what they see on the board, using **KataGo** as the teacher. v1–v5 trained with **GRPO** only; v6 trains by **SFT** first (rules, then KataGo's moves), and that is what worked.
+- **Current state:** the v6 generation is complete and no experiment is running. The release model is **exp06b** (`v6b`, Qwen3-8B + LoRA r=128, `train_sft_v6.py`); the GRPO stage after it (exp06c, `train_grpo_v6.py`) added nothing measurable. See ADR 0007 and its Amendment 1.
 - **Experiment ↔ W&B mapping and the exp04 post-mortem:** `notebooks/exp01-04_analysis.ipynb` (executed; data cached in `notebooks/data/`).
-- **Edge deployment (proven):** v4 checkpoint → GGUF Q4_K_M → **LM Studio** → **C++ GTP proxy** → **Lizzie** (Go GUI). Also supports loading the **un-fine-tuned base model** for comparison.
+- **Edge deployment:** GGUF Q4_K_M → **LM Studio** → **C++ GTP proxy** → **Lizzie** (Go GUI). v6b uses `export_gguf_model_v6.sh` + `gtp_proxy_v6.cpp`; v4 and the **un-fine-tuned base model** have their own proxies. User-facing guide: `docs/DEPLOYMENT.md`.
 - **Legacy:** `train_grpo_v3.py` (v3 dataset), `train_grpo.py` (Qwen2.5-7B v1).
 
 ---
@@ -88,7 +88,7 @@ Typical v3 flow (each step feeds the next; edit paths in scripts as needed):
 **v4 dataset (do not re-augment):** from the **already augmented** shuffled v3 file, run:
 
 ```bash
-python prepare_v4_dataset.py
+python src/data_acquiring/get_train_ready_data/prepare_v4_dataset.py
 ```
 
 This builds **`data/training_data_v4.jsonl`**: restores **valid empty coordinates** in each prompt (stripped by augmentation), **downsamples lopsided** positions (root winrate above 0.95 or below 0.05) to **30%**, keeps balanced positions fully, then shuffles (113,404 rows).
@@ -316,6 +316,21 @@ reasoning layer in `[−0.2, +0.05]`: coordinate mention (+0.05), length window
 
 ## Edge deployment & Lizzie integration
 
+### v6b (Qwen3-8B) — current
+
+```bash
+bash src/deployment/export_gguf_model_v6.sh      # merged v6b -> Q4_K_M, CPU only
+g++ -std=c++17 -O2 -o tools/bin/gtp_proxy_v6 src/interception/gtp_proxy_v6.cpp -lpthread
+python src/interception/test_gtp_proxy_v6.py tools/bin/gtp_proxy_v6
+```
+
+`gtp_proxy_v6.cpp` also builds on Linux, so the whole path can be tested here
+against `llama-server`. The test compares its prompt byte for byte with
+`play_v6.py`. Two v4 proxy habits it drops: sending the whole game as "Last
+moves" (training used the last 8) and appending `/no_think` (the GGUF's chat
+template has thinking switched off instead). `/tmp` is mounted noexec on this
+server; build into `tools/bin/`.
+
 ### v4 (Qwen3-8B) — proven
 
 Full pipeline: **LoRA merge → GGUF Q4_K_M → LM Studio → C++ GTP proxy → Lizzie**.
@@ -353,7 +368,7 @@ LM Studio can load one model at a time on 8GB VRAM. Switch between fine-tuned an
 
 ### Legacy v1 (Qwen2.5-7B) — proven
 
-- Script: `src/deployment/legacy_7b/export_gguf_model.sh`
+- Script: `src/deployment/export_gguf_model.sh`
 - Proxy: `gtp_proxy.cpp` / `gtp_proxy.exe`
 - Model: `qwen-7b-go-Q4_K_M.gguf` (on HF: `brightonliuzZ/qwen2.5-7b-go`)
 
@@ -607,7 +622,8 @@ alone. **Before committing to any multi-day run, do the pre-flight below.**
 
 | Repo | Contents | Use case |
 |------|----------|----------|
-| [brightonliuzZ/qwen3-8b-go-v4](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v4) | Full-precision merged model + `qwen3-8b-go-v4-Q4_K_M.gguf` | **Primary deployment model** |
+| [brightonliuzZ/qwen3-8b-go-v6b](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v6b) | `qwen3-8b-go-v6b-Q4_K_M.gguf` (exp06b) | **Primary deployment model** |
+| [brightonliuzZ/qwen3-8b-go-v4](https://huggingface.co/brightonliuzZ/qwen3-8b-go-v4) | Full-precision merged model + `qwen3-8b-go-v4-Q4_K_M.gguf` | v4 deployment |
 | [brightonliuzZ/qwen2.5-7b-go](https://huggingface.co/brightonliuzZ/qwen2.5-7b-go) | Legacy 7B full-precision merged model + `qwen-7b-go-Q4_K_M.gguf` | Legacy deployment |
 | [brightonliuzZ/grpo-go-checkpoints](https://huggingface.co/brightonliuzZ/grpo-go-checkpoints) | Raw LoRA checkpoints, full and resumable (adapter + optimizer + scheduler + RNG): `v1/checkpoint-800`, `v2/checkpoint-1000`, `v3/checkpoint-500`, `v4/checkpoint-{1500,5000}`, **`v5c/checkpoint-5000`** (exp05c, best held-out eval), and the v6 generation's three adapters — `v6a/` (rules SFT), **`v6b/` (the release model: 1.000 vs random, 0 illegal)** and `v6c2/` (GRPO, published for reproducibility, no improvement over v6b). Folder names mirror the local `runs/…-<suffix>/` directory, **not** the CONTEXT.md generation numbering | Resuming / research |
 | [brightonliuzZ/katago-grpo-datasets](https://huggingface.co/datasets/brightonliuzZ/katago-grpo-datasets) | `training_data_augmented_v3.jsonl` | Data / research |
@@ -677,7 +693,7 @@ what happened and how each item got here.
 
 | Path | Size | Role |
 |------|------|------|
-| `data/training_data_v4.jsonl` | 0.8 G | **Active training dataset** — 113,404 records |
+| `data/training_data_v4.jsonl` | 0.8 G | v4 training dataset — 113,404 records |
 | `data/training_data_augmented_shuffled_v3.jsonl` | 1.8 G | v4 dataset source — 270,000 records |
 | `data/training_data_augmented_v3.jsonl` | 1.8 G | From HF; the only surviving dataset of the incident |
 | `data/training_data_quality_filtered_v3.jsonl` | 0.1 G | 16,875 records, reconstructed from the augmented file |
@@ -723,7 +739,7 @@ intermediates were deleted as regenerable.
 | exp05 (v5) preparation (2026-08-03) | Complete — reward+script+tests+split+Dockerfile ready (ADR 0006) |
 | exp05 run (2026-08-04→05) | **Stopped at ~1490 steps** — flatline; root cause = ~5× effective-step-size deficit (ADR 0006 Amendment 2); weight sync exonerated by `tmp/discriminate_v5.py` |
 | exp05b run (2026-08-05→06) | **Stopped at ~2000 steps** — flat again; trainer learned (`‖lora_B‖`=1.05) but vLLM generated from frozen base: TRL 1.9.2 sleep-mode `reload_weights` bug (trl#5312, ADR 0006 Amendment 3) |
-| **exp05c (v5c, 2026-08-06 →)** | **Running (W&B `lc4hyp23`) — first curve that learns: core 0.401→0.492 @1500 steps, eval core 0.4853→0.5059, entropy 0.52 stable. Crashed once at step 1616 (`none_dealloc`, random C-extension bug); resumed. Now launched via `run_with_restart.sh` (ADR 0006 Amendment 4)** |
+| **exp05c (v5c, 2026-08-06 →)** | **Complete (W&B `lc4hyp23`), superseded by v6 — first curve that learns: core 0.401→0.492 @1500 steps, eval core 0.4853→0.5059, entropy 0.52 stable. Crashed once at step 1616 (`none_dealloc`, random C-extension bug); resumed. Now launched via `run_with_restart.sh` (ADR 0006 Amendment 4)** |
 | exp06a (v6 rules SFT, 2026-08-23→24, W&B `ca2953c3`) | Complete — 18,890 steps, 28.4 h. Rule probe on the v6 held-out split; the first v5-file probe result was invalid (leakage: 398 training examples were built from those boards) |
 | exp06b (v6 play SFT, 2026-08-24→25, W&B `dd9e6686`) | Complete — 3,676 steps, 9.6 h. **The generation's release model**: top-1 0.356, top-3 0.611, legal 1.000; ladder 1.000 vs random with **0 illegal moves**, 0.280 vs GnuGo L1, 0.170 vs L10 — the project's first wins against GnuGo |
 | exp06c run 1 (GRPO, 2026-08-29→09-01, W&B `b9993420`) | Stopped at 2,776/4,000 — held-out top-1 flat across 5 evals while train tier rose 0.439→0.490 and `frac_reward_zero_std` climbed to 0.33. Preceded by two aborted launches: `62cc1ec1` (OOM) and `34d4154e` (`entropy_target` 0.5 inherited from ADR 0006 drove entropy 0.10→0.51 and legality 1.000→0.335) |
@@ -741,13 +757,11 @@ intermediates were deleted as regenerable.
   refereed games against three opponents; base / v4 / v5c / v6b / v6c2 all have
   50-game results in `docs/eval/`. v5c wins 0.560 vs the random bot and 0.000
   against both GnuGo levels.
-- **No v6 model has been merged into a deployable artifact.** The published
-  GGUF is still v4's, built from the lost `checkpoint-3000`. exp06b is the
-  first model in the project that plays legally (0 illegal moves in 50 games)
-  and beats GnuGo, and `runs/Qwen3-8B-SFT-Go-v6b-merged` already exists
-  locally — but it has never been quantized, published as a model repo, or run
-  through the Lizzie path in "Edge deployment". v4's and v5c's adapters are
-  likewise unmerged. **This is now the single-copy risk**: only the LoRA
-  adapters are on HF.
+- ~~**No v6 model has been merged into a deployable artifact.**~~ — **closed
+  2026-12-25:** v6b is quantized and published as `brightonliuzZ/qwen3-8b-go-v6b`,
+  with its own proxy (`gtp_proxy_v6.cpp`). Checked on this server with
+  `llama-server` on CPU; **not yet played through LM Studio + Lizzie on Windows**.
+  The full-precision merged weights are only local, but can be rebuilt from the
+  `v6b/` adapter with `merge_sft_v6.py`.
 - v4 training reached epoch 0.35 of a 270,000-step schedule; v5c reached epoch
   0.45 of its own. Resuming either is possible from the checkpoints above.
