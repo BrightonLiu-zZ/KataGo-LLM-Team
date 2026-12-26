@@ -51,6 +51,8 @@ qwen3-8b-go-v4-f16.gguf
 
 qwen3-8b-go-v4-Q4_K_M.gguf
 
+qwen3-8b-go-v6b-*.gguf
+
 demo_videos/
 
 .cursorignore
